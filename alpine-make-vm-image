@@ -357,6 +357,43 @@ setup_extlinux() {
 		| { grep -Fv 'extlinux: cannot open device /dev' ||:; } >&2
 }
 
+setup_limine() {
+	local mnt="$1"  # path of directory where is root device currently mounted
+	local arch="$2"  # target architecture
+	local root_dev="$3"  # root device
+	local modules="$4"  # modules which should be loaded before pivot_root
+	local kernel_flavor="$5"  # name of default kernel to boot
+
+	# NOTE: When console=$SERIAL_PORT is added here, no messages are printed to
+	#  console on QEMU after switch_root. 'console=tty0' must be explicitly set
+	#  for aarch64 (it's the default on x86_64).
+	cat > "$mnt"/boot/limine.conf <<EOF
+timeout: 1
+
+/Alpine Linux
+    protocol: linux
+    path: boot():/vmlinuz-$kernel_flavor
+    cmdline: root=$root_dev modules=$modules console=tty0
+    module_path: boot():/initramfs-$kernel_flavor
+EOF
+
+	local image
+	case "$arch" in
+		x86_64)
+			_apk add --root "$mnt" --no-scripts limine-efi-x86_64
+			image='BOOTX64.EFI'
+			;;
+		aarch64)
+			_apk add --root "$mnt" --no-scripts limine-efi-aarch64
+			image='BOOTAA64.EFI'
+			;;
+		*)
+			die "Architecture $arch is not supported by limine"
+			;;
+	esac
+	install -m 755 "$mnt"/usr/share/limine/"$image" "$mnt"/boot/EFI/BOOT/"$image"
+}
+
 # Configures mkinitfs.
 setup_mkinitfs() {
 	local mnt="$1"  # path of directory where is root device currently mounted
@@ -572,6 +609,7 @@ mount "$root_dev" "$mount_dir"
 if [ "$BOOT_MODE" = 'UEFI' ]; then
 	install -d -m 000 "$mount_dir"/boot
 	mount -t vfat "$esp_dev" "$mount_dir"/boot
+	install -d -m 000 "$mount_dir"/boot/EFI/BOOT
 fi
 
 #-----------------------------------------------------------------------
@@ -610,6 +648,12 @@ fsprogs_pkgs=
 prepare_chroot .
 
 #-----------------------------------------------------------------------
+einfo "Installing and configuring mkinitfs"
+
+_apk add --root . mkinitfs
+setup_mkinitfs . "base $ROOTFS $INITFS_FEATURES"
+
+#-----------------------------------------------------------------------
 einfo "Installing kernel linux-$KERNEL_FLAVOR"
 
 if [ "$KERNEL_FLAVOR" = 'virt' ]; then
@@ -620,23 +664,22 @@ else
 fi
 
 #-----------------------------------------------------------------------
-einfo "Installing and configuring mkinitfs"
+case "$BOOT_MODE" in
+	BIOS)
+		einfo 'Setting up extlinux bootloader'
+		_apk add --root . --no-scripts syslinux
+		setup_extlinux . "UUID=$root_uuid" "$ROOTFS" "$KERNEL_FLAVOR" "$SERIAL_PORT"
 
-_apk add --root . mkinitfs
-setup_mkinitfs . "base $ROOTFS $INITFS_FEATURES"
-
-#-----------------------------------------------------------------------
-if [ "$BOOT_MODE" = 'BIOS' ]; then
-	einfo 'Setting up extlinux bootloader'
-
-	_apk add --root . --no-scripts syslinux
-	setup_extlinux . "UUID=$root_uuid" "$ROOTFS" "$KERNEL_FLAVOR" "$SERIAL_PORT"
-
-	if [ "$PARTITION" = yes ]; then
-		dd bs=440 count=1 conv=notrunc if=usr/share/syslinux/gptmbr.bin of="$disk_dev"
-		sync
-	fi
-fi
+		if [ "$PARTITION" = yes ]; then
+			dd bs=440 count=1 conv=notrunc if=usr/share/syslinux/gptmbr.bin of="$disk_dev"
+			sync
+		fi
+		;;
+	UEFI)
+		einfo 'Setting up limine bootloader'
+		setup_limine . "${ARCH:-"$HOST_ARCH"}" "UUID=$root_uuid" "$ROOTFS" "$KERNEL_FLAVOR"
+		;;
+esac
 
 #-----------------------------------------------------------------------
 einfo 'Configuring system'
@@ -650,18 +693,6 @@ if [ "$BOOT_MODE" = 'UEFI' ]; then
 	echo "LABEL=EFI	/boot		vfat\
 	rw,relatime,fmask=0133,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro	0 2" \
 	>> etc/fstab
-
-	# This script is interpreted by UEFI.
-	# NOTE: When console=$SERIAL_PORT is added here, no messages are printed to
-	#  console on QEMU after switch_root. 'console=tty0' must be explicitly set
-	#  for aarch64 (it's the default on x86_64).
-	echo "vmlinuz-$KERNEL_FLAVOR" \
-		"initrd=initramfs-$KERNEL_FLAVOR" \
-		"root=UUID=$root_uuid" \
-		"rootfstype=$ROOTFS" \
-		"modules=$(echo $INITFS_FEATURES | tr ' ' ',')" \
-		'console=tty0' \
-		> boot/startup.nsh
 fi
 
 # We just prepare this config, but don't start the networking service.
